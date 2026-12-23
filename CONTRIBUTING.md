@@ -6,7 +6,7 @@ Thanks for your interest in contributing to **Analyze Claude Tokens**.
 
 ## 🎯 Contribution Scope
 
-Good contributions include:
+Good contributions include the following.
 
 - Bug fixes
 - Test coverage improvements
@@ -16,36 +16,36 @@ Good contributions include:
 
 ## 🧰 Local Setup
 
-Requirements:
-
 - Python 3.10+
 - Git
 
-Run locally:
+To inspect the CLI without scanning your local session history, run the following.
 
 ```bash
-python analyze-claude-tokens.py
+python analyze-claude-tokens.py --help
 ```
 
-Windows PowerShell:
+On Windows PowerShell, use `py`.
 
 ```powershell
-py analyze-claude-tokens.py
+py analyze-claude-tokens.py --help
 ```
 
 ## ✅ Testing
 
-Before opening a PR, run tests:
+Run the suite before opening a pull request.
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-PowerShell:
+On Windows PowerShell, use `py`.
 
 ```powershell
 py -m unittest discover -s tests -v
 ```
+
+Use synthetic JSONL records to reproduce parser and report bugs. Run CLI tests with temporary directories and `--only-session-dirs` so they use only the test inputs. GitHub Actions tests the supported minimum Python version and Python 3.14 on Linux, macOS, and Windows.
 
 ## 🧭 Code Style
 
@@ -61,7 +61,7 @@ py -m unittest discover -s tests -v
 - Group related changes in the same commit.
 - Avoid mixing refactors and feature changes without reason.
 
-Example:
+Use a message such as the following.
 
 ```text
 feat: add language-prefixed timestamp output folders
@@ -69,29 +69,29 @@ feat: add language-prefixed timestamp output folders
 
 ## 🚀 Pull Request Checklist
 
-Before submitting:
+Before submitting, check the following.
 
 - Tests pass locally.
 - Documentation was updated (if needed).
 - No sensitive/local files were included.
-- Generated artifacts were not committed (for example: `reports/`, `prompts/`, caches).
+- Generated reports, real transcripts, and local settings stay in your workspace.
+- Review the staging area with `git diff --cached --name-only` and `git diff --cached` before committing.
 - PR description explains what changed and why.
 
 ## 🐞 Reporting Issues
 
-When opening an issue, include:
+When opening an issue, include the following.
 
 - Clear summary
 - Steps to reproduce
 - Expected behavior
 - Actual behavior
 - Environment details (OS, Python version, command used)
+- A minimal synthetic transcript if the issue depends on the input format
 
 ## 🔐 Security
 
-Please do not post secrets, private logs, tokens, or exploit details in public issues.
-
-For responsible disclosure, follow the instructions in [SECURITY.md](SECURITY.md).
+Use the private reporting instructions in [SECURITY.md](SECURITY.md) for security issues. Use synthetic data in public issues.
 
 ## 💬 Questions
 

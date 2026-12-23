@@ -14,16 +14,23 @@ It groups sessions by project, reports token usage, and extracts user prompts.
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import re
 import shutil
 import sys
+import unicodedata
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+
+VERSION = "1.1.0"
 
 
 def parse_optional_int_env(name: str) -> int | None:
@@ -83,6 +90,7 @@ TRANSLATIONS = {
         "col_total": "Total",
         "col_input": "Input",
         "col_cached_input": "Cached Input",
+        "col_cache_creation": "Cache Writes",
         "col_output": "Output",
         "col_reasoning": "Reasoning",
         "col_parent_session": "Parent Session",
@@ -111,6 +119,7 @@ TRANSLATIONS = {
         "report_total_tokens": "- **Total tokens**: {value}",
         "report_input": "  - Input: {value}",
         "report_cached_input": "  - Cached input: {value}",
+        "report_cache_creation": "  - Cache writes: {value}",
         "report_output": "  - Output: {value}",
         "report_reasoning_output": "  - Reasoning output: {value}",
         "report_subagent_sessions": "- **Subagent sessions**: {count} ({tokens} tokens)",
@@ -118,11 +127,11 @@ TRANSLATIONS = {
         "report_by_project": "## By Project",
         "report_most_costly_sessions": "## Most Costly Sessions",
         "report_session_title": "### {index}. {project} - {tokens} tokens",
-        "report_session_label": "- **Session**: `{session_id}`",
+        "report_session_label": "- **Session**: {session_id}",
         "report_started_label": "- **Started**: {value}",
-        "report_cwd_label": "- **CWD**: `{value}`",
+        "report_cwd_label": "- **CWD**: {value}",
         "report_direct_subagents_label": "- **Direct subagents**: {count}",
-        "report_tokens_label": "- **Tokens**: input={input}, cached_input={cached_input}, output={output}, reasoning={reasoning}",
+        "report_tokens_label": "- **Tokens**: input={input}, cached_input={cached_input}, cache_write={cache_creation}, output={output}, reasoning={reasoning}",
         "report_first_prompt_label": "- **First prompt**:",
         "report_highest_ratios": "## Highest Input/Output Ratios",
         "report_subagent_overhead_hotspots": "## Subagent Overhead Hotspots",
@@ -136,16 +145,17 @@ TRANSLATIONS = {
         "insight_subagent_cost": "- Subagent usage is a major cost center: {subagent_tokens} of {grand_total} total tokens ({share}) are in subagent sessions.",
         "insight_context_replay": "- Context replay dominates output: input/output is {input_output_ratio} and cached-input/output is {cached_output_ratio} across the whole report window.",
         "insight_top_sessions_share": "- A small number of sessions dominate spend: the top 5 non-subagent sessions account for {tokens} tokens ({share} of total usage).",
-        "insight_hotspot": "- The largest subagent hotspot is `{session_id}` in {project}: {descendant_count} descendant subagents consumed {descendant_tokens} tokens, equal to {overhead_ratio} of the parent session's own token count.",
-        "insight_instruction_heavy": "- The heaviest static instruction payload observed was in `{session_id}` ({project}) at {instruction_chars} characters, or about ~{instruction_tokens} tokens before any repo/file context was added.",
+        "insight_hotspot": "- The largest subagent hotspot is {session_id} in {project}: {descendant_count} descendant subagents consumed {descendant_tokens} tokens, equal to {overhead_ratio} of the parent session's own token count.",
+        "insight_instruction_heavy": "- The heaviest static instruction payload observed was in {session_id} ({project}) at {instruction_chars} characters, or about ~{instruction_tokens} tokens before any repo/file context was added.",
         "prompts_title": "# Prompts: {project}",
         "prompts_summary": "{prompt_count} prompts across {session_count} sessions",
-        "prompts_session_item": "## {index}. [{timestamp}] Session `{session_id}`",
+        "prompts_session_item": "## {index}. [{timestamp}] Session {session_id}",
         "unknown": "unknown",
         "console_scanning": "Scanning Claude sessions...",
         "console_found_projects": "Found {count} projects",
         "console_found_files": "Found {count} JSONL files across {dirs} configured directories",
         "console_no_jsonl_hint": "No JSONL session files were found. Verify Claude transcript locations or pass --session-dir.",
+        "console_no_usage": "No sessions with recorded token usage matched the selected date range.",
         "console_total_summary": "Total: {tokens} tokens across {sessions} sessions in {projects} projects",
         "console_top_10": "Top 10 costliest sessions:",
         "console_no_prompt": "no prompt captured",
@@ -165,6 +175,7 @@ TRANSLATIONS = {
         "col_total": "Total",
         "col_input": "Entrada",
         "col_cached_input": "Entrada em Cache",
+        "col_cache_creation": "Gravação em Cache",
         "col_output": "Saída",
         "col_reasoning": "Raciocínio",
         "col_parent_session": "Sessão Pai",
@@ -193,6 +204,7 @@ TRANSLATIONS = {
         "report_total_tokens": "- **Total de tokens**: {value}",
         "report_input": "  - Entrada: {value}",
         "report_cached_input": "  - Entrada em cache: {value}",
+        "report_cache_creation": "  - Gravação em cache: {value}",
         "report_output": "  - Saída: {value}",
         "report_reasoning_output": "  - Saída de raciocínio: {value}",
         "report_subagent_sessions": "- **Sessões de subagente**: {count} ({tokens} tokens)",
@@ -200,11 +212,11 @@ TRANSLATIONS = {
         "report_by_project": "## Por Projeto",
         "report_most_costly_sessions": "## Sessões Mais Caras",
         "report_session_title": "### {index}. {project} - {tokens} tokens",
-        "report_session_label": "- **Sessão**: `{session_id}`",
+        "report_session_label": "- **Sessão**: {session_id}",
         "report_started_label": "- **Iniciada**: {value}",
-        "report_cwd_label": "- **CWD**: `{value}`",
+        "report_cwd_label": "- **CWD**: {value}",
         "report_direct_subagents_label": "- **Subagentes diretos**: {count}",
-        "report_tokens_label": "- **Tokens**: entrada={input}, entrada_em_cache={cached_input}, saída={output}, raciocínio={reasoning}",
+        "report_tokens_label": "- **Tokens**: entrada={input}, entrada_em_cache={cached_input}, gravacao_em_cache={cache_creation}, saída={output}, raciocínio={reasoning}",
         "report_first_prompt_label": "- **Primeiro prompt**:",
         "report_highest_ratios": "## Maiores Razões Entrada/Saída",
         "report_subagent_overhead_hotspots": "## Pontos Críticos de Overhead de Subagentes",
@@ -218,16 +230,17 @@ TRANSLATIONS = {
         "insight_subagent_cost": "- O uso de subagentes é um grande centro de custo: {subagent_tokens} de {grand_total} tokens totais ({share}) estão em sessões de subagente.",
         "insight_context_replay": "- A repetição de contexto domina a saída: entrada/saída = {input_output_ratio} e cache/saída = {cached_output_ratio} em todo o período analisado.",
         "insight_top_sessions_share": "- Um pequeno número de sessões concentra o gasto: as 5 maiores sessões não subagente somam {tokens} tokens ({share} do uso total).",
-        "insight_hotspot": "- O maior hotspot de subagente é `{session_id}` em {project}: {descendant_count} subagentes descendentes consumiram {descendant_tokens} tokens, equivalente a {overhead_ratio} do total da sessão pai.",
-        "insight_instruction_heavy": "- A maior carga estática de instruções foi observada em `{session_id}` ({project}), com {instruction_chars} caracteres, cerca de ~{instruction_tokens} tokens antes de adicionar contexto de repositório/arquivos.",
+        "insight_hotspot": "- O maior hotspot de subagente é {session_id} em {project}: {descendant_count} subagentes descendentes consumiram {descendant_tokens} tokens, equivalente a {overhead_ratio} do total da sessão pai.",
+        "insight_instruction_heavy": "- A maior carga estática de instruções foi observada em {session_id} ({project}), com {instruction_chars} caracteres, cerca de ~{instruction_tokens} tokens antes de adicionar contexto de repositório/arquivos.",
         "prompts_title": "# Prompts: {project}",
         "prompts_summary": "{prompt_count} prompts em {session_count} sessões",
-        "prompts_session_item": "## {index}. [{timestamp}] Sessão `{session_id}`",
+        "prompts_session_item": "## {index}. [{timestamp}] Sessão {session_id}",
         "unknown": "desconhecido",
         "console_scanning": "Analisando sessões do Claude...",
         "console_found_projects": "Encontrados {count} projetos",
         "console_found_files": "Encontrados {count} arquivos JSONL em {dirs} diretórios configurados",
         "console_no_jsonl_hint": "Nenhum arquivo JSONL de sessão foi encontrado. Verifique os caminhos de transcript do Claude ou use --session-dir.",
+        "console_no_usage": "Nenhuma sessão com uso de tokens registrado corresponde ao período selecionado.",
         "console_total_summary": "Total: {tokens} tokens em {sessions} sessões de {projects} projetos",
         "console_top_10": "Top 10 sessões mais caras:",
         "console_no_prompt": "nenhum prompt capturado",
@@ -247,6 +260,7 @@ TRANSLATIONS = {
         "col_total": "Total",
         "col_input": "Entrada",
         "col_cached_input": "Entrada em Cache",
+        "col_cache_creation": "Escrita em Cache",
         "col_output": "Saída",
         "col_reasoning": "Raciocínio",
         "col_parent_session": "Sessão Pai",
@@ -275,6 +289,7 @@ TRANSLATIONS = {
         "report_total_tokens": "- **Total de tokens**: {value}",
         "report_input": "  - Entrada: {value}",
         "report_cached_input": "  - Entrada em cache: {value}",
+        "report_cache_creation": "  - Escrita em cache: {value}",
         "report_output": "  - Saída: {value}",
         "report_reasoning_output": "  - Saída de raciocínio: {value}",
         "report_subagent_sessions": "- **Sessões de subagente**: {count} ({tokens} tokens)",
@@ -282,11 +297,11 @@ TRANSLATIONS = {
         "report_by_project": "## Por Projeto",
         "report_most_costly_sessions": "## Sessões Mais Dispendiosas",
         "report_session_title": "### {index}. {project} - {tokens} tokens",
-        "report_session_label": "- **Sessão**: `{session_id}`",
+        "report_session_label": "- **Sessão**: {session_id}",
         "report_started_label": "- **Iniciada**: {value}",
-        "report_cwd_label": "- **CWD**: `{value}`",
+        "report_cwd_label": "- **CWD**: {value}",
         "report_direct_subagents_label": "- **Subagentes diretos**: {count}",
-        "report_tokens_label": "- **Tokens**: entrada={input}, entrada_em_cache={cached_input}, saída={output}, raciocínio={reasoning}",
+        "report_tokens_label": "- **Tokens**: entrada={input}, entrada_em_cache={cached_input}, escrita_em_cache={cache_creation}, saída={output}, raciocínio={reasoning}",
         "report_first_prompt_label": "- **Primeiro prompt**:",
         "report_highest_ratios": "## Maiores Rácios Entrada/Saída",
         "report_subagent_overhead_hotspots": "## Pontos Críticos de Overhead de Subagentes",
@@ -300,16 +315,17 @@ TRANSLATIONS = {
         "insight_subagent_cost": "- O uso de subagentes é um grande centro de custo: {subagent_tokens} de {grand_total} tokens totais ({share}) estão em sessões de subagente.",
         "insight_context_replay": "- A repetição de contexto domina a saída: entrada/saída = {input_output_ratio} e cache/saída = {cached_output_ratio} em todo o período analisado.",
         "insight_top_sessions_share": "- Um pequeno número de sessões concentra o custo: as 5 maiores sessões não subagente totalizam {tokens} tokens ({share} do uso total).",
-        "insight_hotspot": "- O maior hotspot de subagente é `{session_id}` em {project}: {descendant_count} subagentes descendentes consumiram {descendant_tokens} tokens, equivalente a {overhead_ratio} do total da sessão pai.",
-        "insight_instruction_heavy": "- A maior carga estática de instruções foi observada em `{session_id}` ({project}), com {instruction_chars} caracteres, cerca de ~{instruction_tokens} tokens antes de adicionar contexto de repositório/ficheiros.",
+        "insight_hotspot": "- O maior hotspot de subagente é {session_id} em {project}: {descendant_count} subagentes descendentes consumiram {descendant_tokens} tokens, equivalente a {overhead_ratio} do total da sessão pai.",
+        "insight_instruction_heavy": "- A maior carga estática de instruções foi observada em {session_id} ({project}), com {instruction_chars} caracteres, cerca de ~{instruction_tokens} tokens antes de adicionar contexto de repositório/ficheiros.",
         "prompts_title": "# Prompts: {project}",
         "prompts_summary": "{prompt_count} prompts em {session_count} sessões",
-        "prompts_session_item": "## {index}. [{timestamp}] Sessão `{session_id}`",
+        "prompts_session_item": "## {index}. [{timestamp}] Sessão {session_id}",
         "unknown": "desconhecido",
         "console_scanning": "A analisar sessões do Claude...",
         "console_found_projects": "Encontrados {count} projetos",
         "console_found_files": "Encontrados {count} ficheiros JSONL em {dirs} diretórios configurados",
         "console_no_jsonl_hint": "Não foram encontrados ficheiros JSONL de sessão. Verifique os caminhos de transcript do Claude ou use --session-dir.",
+        "console_no_usage": "Nenhuma sessão com utilização de tokens registada corresponde ao período escolhido.",
         "console_total_summary": "Total: {tokens} tokens em {sessions} sessões de {projects} projetos",
         "console_top_10": "Top 10 sessões mais dispendiosas:",
         "console_no_prompt": "nenhum prompt capturado",
@@ -329,6 +345,7 @@ TRANSLATIONS = {
         "col_total": "Total",
         "col_input": "Entrada",
         "col_cached_input": "Entrada en Caché",
+        "col_cache_creation": "Escritura en Caché",
         "col_output": "Salida",
         "col_reasoning": "Razonamiento",
         "col_parent_session": "Sesión Padre",
@@ -357,6 +374,7 @@ TRANSLATIONS = {
         "report_total_tokens": "- **Total de tokens**: {value}",
         "report_input": "  - Entrada: {value}",
         "report_cached_input": "  - Entrada en caché: {value}",
+        "report_cache_creation": "  - Escritura en caché: {value}",
         "report_output": "  - Salida: {value}",
         "report_reasoning_output": "  - Salida de razonamiento: {value}",
         "report_subagent_sessions": "- **Sesiones de subagente**: {count} ({tokens} tokens)",
@@ -364,11 +382,11 @@ TRANSLATIONS = {
         "report_by_project": "## Por Proyecto",
         "report_most_costly_sessions": "## Sesiones Más Costosas",
         "report_session_title": "### {index}. {project} - {tokens} tokens",
-        "report_session_label": "- **Sesión**: `{session_id}`",
+        "report_session_label": "- **Sesión**: {session_id}",
         "report_started_label": "- **Inicio**: {value}",
-        "report_cwd_label": "- **CWD**: `{value}`",
+        "report_cwd_label": "- **CWD**: {value}",
         "report_direct_subagents_label": "- **Subagentes directos**: {count}",
-        "report_tokens_label": "- **Tokens**: entrada={input}, entrada_en_caché={cached_input}, salida={output}, razonamiento={reasoning}",
+        "report_tokens_label": "- **Tokens**: entrada={input}, entrada_en_caché={cached_input}, escritura_en_cache={cache_creation}, salida={output}, razonamiento={reasoning}",
         "report_first_prompt_label": "- **Primer prompt**:",
         "report_highest_ratios": "## Mayores Ratios Entrada/Salida",
         "report_subagent_overhead_hotspots": "## Puntos Críticos de Sobrecarga de Subagentes",
@@ -382,16 +400,17 @@ TRANSLATIONS = {
         "insight_subagent_cost": "- El uso de subagentes es un gran centro de coste: {subagent_tokens} de {grand_total} tokens totales ({share}) están en sesiones de subagente.",
         "insight_context_replay": "- La repetición de contexto domina la salida: entrada/salida = {input_output_ratio} y caché/salida = {cached_output_ratio} en todo el período analizado.",
         "insight_top_sessions_share": "- Un pequeño número de sesiones concentra el gasto: las 5 mayores sesiones no subagente suman {tokens} tokens ({share} del uso total).",
-        "insight_hotspot": "- El mayor hotspot de subagente es `{session_id}` en {project}: {descendant_count} subagentes descendientes consumieron {descendant_tokens} tokens, equivalente a {overhead_ratio} del total de la sesión padre.",
-        "insight_instruction_heavy": "- La mayor carga estática de instrucciones se observó en `{session_id}` ({project}), con {instruction_chars} caracteres, cerca de ~{instruction_tokens} tokens antes de añadir contexto de repositorio/archivos.",
+        "insight_hotspot": "- El mayor hotspot de subagente es {session_id} en {project}: {descendant_count} subagentes descendientes consumieron {descendant_tokens} tokens, equivalente a {overhead_ratio} del total de la sesión padre.",
+        "insight_instruction_heavy": "- La mayor carga estática de instrucciones se observó en {session_id} ({project}), con {instruction_chars} caracteres, cerca de ~{instruction_tokens} tokens antes de añadir contexto de repositorio/archivos.",
         "prompts_title": "# Prompts: {project}",
         "prompts_summary": "{prompt_count} prompts en {session_count} sesiones",
-        "prompts_session_item": "## {index}. [{timestamp}] Sesión `{session_id}`",
+        "prompts_session_item": "## {index}. [{timestamp}] Sesión {session_id}",
         "unknown": "desconocido",
         "console_scanning": "Escaneando sesiones de Claude...",
         "console_found_projects": "Se encontraron {count} proyectos",
         "console_found_files": "Se encontraron {count} archivos JSONL en {dirs} directorios configurados",
         "console_no_jsonl_hint": "No se encontraron archivos JSONL de sesión. Verifica las rutas de transcript de Claude o usa --session-dir.",
+        "console_no_usage": "Ninguna sesión con uso de tokens registrado coincide con el periodo seleccionado.",
         "console_total_summary": "Total: {tokens} tokens en {sessions} sesiones de {projects} proyectos",
         "console_top_10": "Top 10 sesiones más costosas:",
         "console_no_prompt": "no se capturó ningún prompt",
@@ -413,7 +432,7 @@ def dedupe_paths(paths: list[Path]) -> list[Path]:
     unique: list[Path] = []
     for path in paths:
         expanded = path.expanduser()
-        normalized = str(expanded).replace("\\", "/").rstrip("/").lower()
+        normalized = os.path.normcase(os.path.realpath(expanded))
         if normalized in seen:
             continue
         seen.add(normalized)
@@ -423,7 +442,7 @@ def dedupe_paths(paths: list[Path]) -> list[Path]:
 
 def get_default_claude_home() -> Path:
     return Path(
-        os.environ.get("CLAUDE_HOME")
+        os.environ.get("CLAUDE_HOME") or os.environ.get("CLAUDE_CONFIG_DIR")
         or str(Path.home() / ".claude")
     ).expanduser()
 
@@ -456,10 +475,13 @@ def parse_session_dirs_list(raw_value: str | None) -> list[Path]:
 def build_session_dirs(
     claude_home: Path,
     cli_session_dirs: list[str] | None = None,
+    *,
+    only_explicit: bool = False,
 ) -> list[Path]:
     env_dirs = parse_session_dirs_list(os.environ.get("CLAUDE_SESSION_DIRS"))
     cli_dirs = [Path(item).expanduser() for item in (cli_session_dirs or []) if item]
-    return dedupe_paths(build_default_session_dirs(claude_home) + env_dirs + cli_dirs)
+    directories = [] if only_explicit else build_default_session_dirs(claude_home)
+    return dedupe_paths(directories + env_dirs + cli_dirs)
 
 
 CLAUDE_HOME = get_default_claude_home()
@@ -494,6 +516,32 @@ def resolve_output_dir(raw_output_dir: str | None, lang_code: str) -> Path:
     return output_dir
 
 
+def reserve_output_dir(output_dir: Path, raw_output_dir: str | None, lang_code: str) -> Path:
+    custom_dir = Path(raw_output_dir).expanduser() if raw_output_dir else None
+    if output_dir == custom_dir:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        report_paths = (output_dir / name for name in ("token_report.md", "token_report.json"))
+        if not any(os.path.lexists(path) for path in report_paths):
+            try:
+                (output_dir / "prompts").mkdir()
+            except FileExistsError:
+                pass
+            else:
+                return output_dir
+        output_dir /= build_run_folder_name(lang_code)
+
+    candidate = output_dir
+    suffix = 1
+    while True:
+        try:
+            candidate.mkdir(parents=True)
+        except FileExistsError:
+            suffix += 1
+            candidate = output_dir.with_name(f"{output_dir.name}-{suffix}")
+        else:
+            return candidate
+
+
 OUTPUT_DIR = resolve_output_dir(OUTPUT_DIR_ENV, REPORT_LANG)
 
 # Filter: only include sessions that started within the last N days (None = all time)
@@ -503,12 +551,20 @@ REDACT_PROMPTS = parse_bool_env("REDACT_PROMPTS", default=False)
 WRITE_JSON = parse_bool_env("WRITE_JSON", default=True)
 
 
-def parse_iso_datetime(value: str | None) -> datetime | None:
-    if not value:
+def parse_iso_datetime(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
         return None
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        timestamp = datetime.fromisoformat(value)
     except ValueError:
+        return None
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    try:
+        return timestamp.astimezone(timezone.utc)
+    except OverflowError:
         return None
 
 
@@ -531,26 +587,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=tr("app_description")
     )
-    parser.add_argument(
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    date_options = parser.add_mutually_exclusive_group()
+    date_options.add_argument(
         "--since-days",
         type=int,
-        default=SINCE_DAYS,
-        help="Only include sessions started within the last N days.",
+        help="Only include sessions started within the last N days (0 for all time).",
     )
-    parser.add_argument(
+    date_options.add_argument(
         "--since-date",
-        default=SINCE_DATE,
         help="Only include sessions started on/after YYYY-MM-DD.",
     )
     parser.add_argument(
         "--claude-home",
         dest="claude_home",
-        default=str(CLAUDE_HOME),
+        default=str(get_default_claude_home()),
         help="Path to Claude home directory (default: ~/.claude).",
     )
     parser.add_argument(
         "--output-dir",
-        default=OUTPUT_DIR_ENV,
+        default=os.environ.get("OUTPUT_DIR"),
         help="Directory for generated reports.",
     )
     parser.add_argument(
@@ -561,24 +617,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Additional session transcript directory (repeatable).",
     )
     parser.add_argument(
+        "--only-session-dirs",
+        action="store_true",
+        help="Use only --session-dir and CLAUDE_SESSION_DIRS, skipping default locations.",
+    )
+    parser.add_argument(
         "--redact-prompts",
         action=argparse.BooleanOptionalAction,
-        default=REDACT_PROMPTS,
+        default=parse_bool_env("REDACT_PROMPTS"),
         help="Redact prompt text in console output and generated reports.",
     )
     parser.add_argument(
         "--json",
         dest="write_json",
         action=argparse.BooleanOptionalAction,
-        default=WRITE_JSON,
+        default=parse_bool_env("WRITE_JSON", default=True),
         help="Generate token_report.json in addition to markdown report.",
     )
     parser.add_argument(
         "--lang",
-        default=REPORT_LANG,
+        default=normalize_lang_code(os.environ.get("REPORT_LANG")),
         help="Report/console language: en, pt-br, pt-pt, es.",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.since_date is None and args.since_days is None:
+        args.since_date = os.environ.get("SINCE_DATE") or None
+        if args.since_date is None:
+            args.since_days = parse_optional_int_env("SINCE_DAYS")
+    return args
 
 
 def configure_runtime(args: argparse.Namespace) -> None:
@@ -593,14 +659,20 @@ def configure_runtime(args: argparse.Namespace) -> None:
 
     if args.since_days is not None and args.since_days < 0:
         raise ValueError("--since-days must be >= 0")
-    if args.since_date:
+    if args.since_date is not None:
         try:
-            datetime.strptime(str(args.since_date), "%Y-%m-%d")
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", args.since_date):
+                raise ValueError
+            datetime.strptime(args.since_date, "%Y-%m-%d")
         except ValueError as exc:
             raise ValueError("--since-date must be in YYYY-MM-DD format") from exc
 
     CLAUDE_HOME = Path(args.claude_home).expanduser()
-    SESSION_DIRS = build_session_dirs(CLAUDE_HOME, args.session_dirs)
+    SESSION_DIRS = build_session_dirs(
+        CLAUDE_HOME, args.session_dirs, only_explicit=args.only_session_dirs
+    )
+    if args.only_session_dirs and not SESSION_DIRS:
+        raise ValueError("--only-session-dirs requires --session-dir or CLAUDE_SESSION_DIRS")
     REPORT_LANG = normalize_lang_code(args.lang)
     OUTPUT_DIR = resolve_output_dir(args.output_dir, REPORT_LANG)
     SINCE_DAYS = args.since_days
@@ -628,8 +700,13 @@ def format_percent(value: float) -> str:
 def sanitize_text(value: Any) -> str:
     if value is None:
         return ""
-    text = str(value).replace("\r", " ").replace("\n", " ")
+    text = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(value))
     return " ".join(text.split())
+
+
+def escape_markdown(value: Any) -> str:
+    text = html.escape(sanitize_text(value), quote=False)
+    return re.sub(r"([\\`*_{}\[\]|!~#])", r"\\\1", text)
 
 
 def truncate_text(value: str, limit: int) -> str:
@@ -646,7 +723,7 @@ def format_table_cell(value: Any, limit: int | None = None) -> str:
     text = sanitize_text(value)
     if limit is not None:
         text = truncate_text(text, limit)
-    return text.replace("|", "\\|")
+    return escape_markdown(text)
 
 
 def short_session_id(session_id: str | None, size: int = 8) -> str:
@@ -672,7 +749,10 @@ def make_safe_filename(name: str, fallback: str = "unknown", limit: int = 80) ->
     safe = "".join(safe_chars).strip("._")
     if not safe:
         safe = fallback
-    return safe[:limit]
+    safe = safe[:limit].encode("utf-8")[:200].decode("utf-8", errors="ignore").rstrip(".")
+    if re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]", safe.split(".")[0], re.I):
+        safe = "_" + safe[1:limit]
+    return safe
 
 
 def normalize_path_for_compare(value: str | None) -> str:
@@ -692,21 +772,23 @@ def iter_session_files() -> list[Path]:
     files: list[Path] = []
     for directory in SESSION_DIRS:
         if directory.is_dir():
-            files.extend(sorted(directory.rglob("*.jsonl")))
-    return files
+            files.extend(path for path in sorted(directory.rglob("*.jsonl")) if path.is_file())
+    return dedupe_paths(files)
 
 
 def derive_project_name(meta: dict[str, Any]) -> str:
     for key in ("project", "project_name", "workspace"):
         value = meta.get(key)
-        if isinstance(value, str) and value:
-            return sanitize_text(value)
+        if isinstance(value, str) and (name := sanitize_text(value)):
+            return name
 
-    git_info = meta.get("git") or {}
-    repository_url = git_info.get("repository_url")
+    git_info = meta.get("git")
+    repository_url = git_info.get("repository_url") if isinstance(git_info, dict) else None
     if isinstance(repository_url, str) and repository_url:
-        parsed = urlparse(repository_url)
-        name = Path(parsed.path).name
+        try:
+            name = Path(urlparse(repository_url).path).name
+        except ValueError:
+            name = ""
         if name.endswith(".git"):
             name = name[:-4]
         if name:
@@ -714,9 +796,9 @@ def derive_project_name(meta: dict[str, Any]) -> str:
 
     cwd = meta.get("cwd")
     if isinstance(cwd, str) and cwd:
-        path = Path(cwd)
-        if path.name:
-            return path.name
+        name = cwd.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+        if name:
+            return name
 
     return "unknown"
 
@@ -737,29 +819,29 @@ def classify_workspace(cwd: str | None) -> str:
     normalized = normalize_path_for_compare(cwd)
     claude_home_normalized = normalize_path_for_compare(str(CLAUDE_HOME))
     worktree_marker = f"{claude_home_normalized}/worktrees"
-    if normalized.startswith(worktree_marker):
+    if normalized == worktree_marker or normalized.startswith(f"{worktree_marker}/"):
         return "claude worktree"
     return "repo root/other"
 
 
 def is_subagent_session(meta: dict[str, Any]) -> bool:
     source = meta.get("source")
-    return isinstance(source, dict) and "subagent" in source
+    return meta.get("is_subagent") is True or (
+        isinstance(source, dict) and "subagent" in source
+    )
 
 
 def get_parent_session_id(meta: dict[str, Any]) -> str | None:
-    if meta.get("forked_from_id"):
-        return meta["forked_from_id"]
+    parent_id = meta.get("parent_session_id") or meta.get("forked_from_id")
+    if isinstance(parent_id, str) and parent_id:
+        return parent_id
 
     source = meta.get("source")
-    if isinstance(source, dict):
-        parent_id = (
-            source.get("subagent", {})
-            .get("thread_spawn", {})
-            .get("parent_thread_id")
-        )
-        if isinstance(parent_id, str) and parent_id:
-            return parent_id
+    subagent = source.get("subagent") if isinstance(source, dict) else None
+    thread_spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+    parent_id = thread_spawn.get("parent_thread_id") if isinstance(thread_spawn, dict) else None
+    if isinstance(parent_id, str) and parent_id:
+        return parent_id
 
     return None
 
@@ -781,7 +863,7 @@ def session_in_range(session: dict[str, Any], cutoff: datetime | None) -> bool:
     if not cutoff:
         return True
     ts = parse_iso_datetime(session.get("timestamp_start"))
-    return ts is None or ts >= cutoff
+    return ts is not None and ts >= cutoff
 
 
 def estimate_instruction_tokens(char_count: int) -> int:
@@ -855,6 +937,7 @@ def empty_usage_totals() -> dict[str, int]:
     return {
         "input_tokens": 0,
         "cached_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
         "output_tokens": 0,
         "reasoning_output_tokens": 0,
         "total_tokens": 0,
@@ -862,13 +945,16 @@ def empty_usage_totals() -> dict[str, int]:
 
 
 def safe_int(value: Any) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
         return 0
+    try:
+        count = int(value)
+    except ValueError:
+        return 0
+    return count if 0 <= count < 2**63 else 0
 
 
-def map_usage_payload(raw_usage: Any) -> dict[str, int]:
+def map_usage_payload(raw_usage: Any, *, legacy: bool = False) -> dict[str, int]:
     if not isinstance(raw_usage, dict):
         return empty_usage_totals()
     cached_input_tokens = raw_usage.get(
@@ -882,17 +968,19 @@ def map_usage_payload(raw_usage: Any) -> dict[str, int]:
     mapped = {
         "input_tokens": safe_int(raw_usage.get("input_tokens", 0)),
         "cached_input_tokens": safe_int(cached_input_tokens),
+        "cache_creation_input_tokens": safe_int(raw_usage.get("cache_creation_input_tokens")),
         "output_tokens": safe_int(raw_usage.get("output_tokens", 0)),
         "reasoning_output_tokens": safe_int(reasoning_output_tokens),
         "total_tokens": safe_int(raw_usage.get("total_tokens", 0)),
     }
     if mapped["total_tokens"] <= 0:
-        mapped["total_tokens"] = (
-            mapped["input_tokens"]
-            + mapped["cached_input_tokens"]
-            + mapped["output_tokens"]
-            + mapped["reasoning_output_tokens"]
-        )
+        mapped["total_tokens"] = mapped["input_tokens"] + mapped["output_tokens"]
+        if not legacy:
+            mapped["total_tokens"] += (
+                mapped["cached_input_tokens"]
+                + mapped["cache_creation_input_tokens"]
+                + mapped["reasoning_output_tokens"]
+            )
     return mapped
 
 
@@ -900,79 +988,51 @@ def usage_has_values(usage: dict[str, int]) -> bool:
     return any(value > 0 for value in usage.values())
 
 
-def extract_usage_candidates(obj: dict[str, Any]) -> list[dict[str, int]]:
-    payload = obj.get("payload")
-    info = payload.get("info") if isinstance(payload, dict) else None
-    message = obj.get("message")
-    candidates: list[Any] = [
-        info.get("total_token_usage") if isinstance(info, dict) else None,
-        info.get("token_usage") if isinstance(info, dict) else None,
-        payload.get("usage") if isinstance(payload, dict) else None,
-        payload.get("token_usage") if isinstance(payload, dict) else None,
-        payload.get("total_token_usage") if isinstance(payload, dict) else None,
-        message.get("usage") if isinstance(message, dict) else None,
-        message.get("token_usage") if isinstance(message, dict) else None,
-        obj.get("usage"),
-        obj.get("token_usage"),
-        obj.get("total_token_usage"),
-    ]
-    usage_events = []
-    for candidate in candidates:
-        usage = map_usage_payload(candidate)
-        if usage_has_values(usage):
-            usage_events.append(usage)
-    return usage_events
+def find_usage(
+    records: tuple[Any, ...], keys: tuple[str, ...]
+) -> dict[str, Any] | None:
+    for record in records:
+        if isinstance(record, dict):
+            for key in keys:
+                usage = record.get(key)
+                if isinstance(usage, dict) and usage:
+                    return usage
+    return None
 
 
-def choose_usage_totals(usage_events: list[dict[str, int]]) -> dict[str, int]:
-    if not usage_events:
-        return empty_usage_totals()
-
-    summed = empty_usage_totals()
-    for usage in usage_events:
-        for key in summed:
-            summed[key] += usage.get(key, 0)
-
-    cumulative_totals = [u["total_tokens"] for u in usage_events if u["total_tokens"] > 0]
-    if len(cumulative_totals) >= 2 and all(
-        prev <= curr for prev, curr in zip(cumulative_totals, cumulative_totals[1:])
-    ):
-        chosen = usage_events[-1].copy()
-    else:
-        chosen = summed
-
-    if chosen["total_tokens"] <= 0:
-        chosen["total_tokens"] = (
-            chosen["input_tokens"]
-            + chosen["cached_input_tokens"]
-            + chosen["output_tokens"]
-            + chosen["reasoning_output_tokens"]
-        )
-    return chosen
+def add_usage(total: dict[str, int], usage: dict[str, int]) -> None:
+    for key in total:
+        total[key] += usage[key]
 
 
-def extract_text_from_value(value: Any) -> str:
+def extract_text_from_value(value: Any, depth: int = 0) -> str:
+    if depth >= 32:
+        return ""
     if isinstance(value, str):
-        return sanitize_text(value)
+        return value.strip()
     if isinstance(value, list):
-        parts = [extract_text_from_value(item) for item in value]
-        return sanitize_text(" ".join(part for part in parts if part))
+        parts = [extract_text_from_value(item, depth + 1) for item in value]
+        return "\n".join(part for part in parts if part)
     if isinstance(value, dict):
+        if value.get("type") in ("tool_result", "tool_use", "thinking", "redacted_thinking"):
+            return ""
         text_value = value.get("text")
         if isinstance(text_value, str) and text_value:
-            return sanitize_text(text_value)
+            return text_value.strip()
         if "content" in value:
-            extracted_content = extract_text_from_value(value.get("content"))
+            extracted_content = extract_text_from_value(value.get("content"), depth + 1)
             if extracted_content:
                 return extracted_content
         for key in ("message", "prompt", "input", "output"):
-            extracted = extract_text_from_value(value.get(key))
+            extracted = extract_text_from_value(value.get(key), depth + 1)
             if extracted:
                 return extracted
     return ""
 
 
 def extract_user_prompt(obj: dict[str, Any]) -> str:
+    if obj.get("isMeta") is True or obj.get("isCompactSummary") is True:
+        return ""
     obj_type = sanitize_text(obj.get("type")).lower()
     role = sanitize_text(obj.get("role")).lower()
     payload = obj.get("payload")
@@ -1075,8 +1135,10 @@ def build_session_result(
     base_instruction_chars = len(base_instruction_text)
     instruction_chars = base_instruction_chars + max_user_instruction_chars
 
-    session_id = meta.get("id") or meta.get("session_id") or jsonl_path.stem
-    timestamp_start = meta.get("timestamp") or first_obj.get("timestamp")
+    session_id = sanitize_text(meta.get("session_id") or meta.get("id")) or jsonl_path.stem
+    timestamp_start = sanitize_text(meta.get("timestamp") or first_obj.get("timestamp")) or None
+    cwd = meta.get("cwd") if isinstance(meta.get("cwd"), str) else None
+    is_subagent = is_subagent_session(meta)
     cached_input_to_output_ratio = compute_cached_input_to_output_ratio(
         {"usage": usage_total, "prompts": prompts}
     )
@@ -1086,14 +1148,14 @@ def build_session_result(
         "project": derive_project_name(meta),
         "session_id": session_id,
         "parent_session_id": get_parent_session_id(meta),
-        "is_subagent": is_subagent_session(meta),
-        "subagent_label": get_subagent_label(meta) if is_subagent_session(meta) else None,
-        "agent_role": meta.get("agent_role"),
-        "originator": meta.get("originator"),
+        "is_subagent": is_subagent,
+        "subagent_label": get_subagent_label(meta) if is_subagent else None,
+        "agent_role": sanitize_text(meta.get("agent_role")) or None,
+        "originator": sanitize_text(meta.get("originator")) or None,
         "source": meta.get("source"),
-        "source_kind": normalize_source(meta.get("source")),
-        "cwd": meta.get("cwd"),
-        "workspace_kind": classify_workspace(meta.get("cwd")),
+        "source_kind": "subagent" if is_subagent else normalize_source(meta.get("source")),
+        "cwd": cwd,
+        "workspace_kind": classify_workspace(cwd),
         "timestamp_start": timestamp_start,
         "usage": usage_total,
         "total_tokens": usage_total["total_tokens"],
@@ -1113,22 +1175,24 @@ def build_session_result(
 
 def parse_legacy_style_session(
     jsonl_path: Path,
-    objects: list[dict[str, Any]],
+    first: dict[str, Any],
+    objects: Iterable[dict[str, Any]],
 ) -> dict[str, Any]:
-    first = objects[0]
-    meta = first.get("payload", {})
+    meta = first.get("payload")
     usage_total = empty_usage_totals()
     prompts: list[dict[str, Any]] = []
     final_message = None
     max_user_instruction_chars = 0
     turn_count = 0
 
-    for obj in objects[1:]:
+    for obj in objects:
         obj_type = obj.get("type")
+        payload = obj.get("payload")
+        if not isinstance(payload, dict):
+            continue
 
         if obj_type == "turn_context":
             turn_count += 1
-            payload = obj.get("payload", {})
             user_instructions = payload.get("user_instructions")
             if isinstance(user_instructions, str):
                 max_user_instruction_chars = max(
@@ -1139,22 +1203,21 @@ def parse_legacy_style_session(
         if obj_type != "event_msg":
             continue
 
-        payload = obj.get("payload", {})
         payload_type = payload.get("type")
 
         if payload_type == "token_count":
-            info = payload.get("info") or {}
-            totals = info.get("total_token_usage") or {}
-            if totals:
-                usage_total = map_usage_payload(totals)
+            totals = find_usage((payload.get("info"), payload), ("total_token_usage",))
+            mapped = map_usage_payload(totals, legacy=True)
+            if usage_has_values(mapped):
+                usage_total = mapped
 
         elif payload_type == "user_message":
-            text = payload.get("message", "")
+            text = extract_text_from_value(payload.get("message"))
             if text:
                 prompts.append(
                     {
                         "text": text,
-                        "timestamp": obj.get("timestamp"),
+                        "timestamp": sanitize_text(obj.get("timestamp")),
                     }
                 )
 
@@ -1175,82 +1238,93 @@ def parse_legacy_style_session(
 
 def parse_claude_style_session(
     jsonl_path: Path,
-    objects: list[dict[str, Any]],
+    first: dict[str, Any],
+    objects: Iterable[dict[str, Any]],
 ) -> dict[str, Any]:
-    first = objects[0]
     meta: dict[str, Any] = {}
-    usage_events: list[dict[str, int]] = []
+    usage_total = empty_usage_totals()
+    cumulative_usage = None
+    message_usage: dict[str, dict[str, Any]] = {}
     prompts: list[dict[str, Any]] = []
-    seen_prompt_keys: set[tuple[str, str]] = set()
+    seen_prompt_keys: set[tuple[str, ...]] = set()
     final_message = None
     max_user_instruction_chars = 0
-    turn_count = 0
+    metadata_keys = (
+        "session_id", "project", "project_name", "workspace", "cwd", "git", "source",
+        "originator", "agent_role", "agent_path", "agent_nickname", "forked_from_id",
+        "parent_session_id", "base_instructions", "system_prompt",
+    )
 
-    for obj in objects:
+    for obj in chain((first,), objects):
         payload = obj.get("payload")
-        if isinstance(payload, dict):
-            if obj.get("type") in {"session_meta", "session_start"} and not meta:
-                meta.update(payload)
-            for key in (
-                "id",
-                "session_id",
-                "cwd",
-                "git",
-                "source",
-                "originator",
-                "agent_role",
-                "agent_path",
-                "agent_nickname",
-                "forked_from_id",
-                "base_instructions",
-                "system_prompt",
-                "timestamp",
-            ):
-                if key in payload and key not in meta:
-                    meta[key] = payload.get(key)
+        if not isinstance(payload, dict):
+            payload = {}
+        for record in (obj, payload):
+            for key in metadata_keys:
+                if not meta.get(key) and record.get(key):
+                    meta[key] = record[key]
+            if "timestamp" not in meta and parse_iso_datetime(record.get("timestamp")):
+                meta["timestamp"] = record["timestamp"]
+            session_id = record.get("sessionId")
+            if not session_id and obj.get("type") in ("session_meta", "session_start"):
+                session_id = record.get("id")
+            if not meta.get("session_id") and isinstance(session_id, str):
+                meta["session_id"] = session_id
 
-        for key in (
-            "id",
-            "session_id",
-            "cwd",
-            "git",
-            "source",
-            "originator",
-            "agent_role",
-            "agent_path",
-            "agent_nickname",
-            "forked_from_id",
-            "base_instructions",
-            "system_prompt",
-            "timestamp",
-        ):
-            if key in obj and key not in meta:
-                meta[key] = obj.get(key)
-
-        user_instructions = None
-        if isinstance(payload, dict):
-            user_instructions = payload.get("user_instructions") or payload.get("instructions")
+        user_instructions = payload.get("user_instructions") or payload.get("instructions")
         if not isinstance(user_instructions, str):
             user_instructions = obj.get("user_instructions")
         if isinstance(user_instructions, str):
             max_user_instruction_chars = max(max_user_instruction_chars, len(user_instructions))
 
-        usage_events.extend(extract_usage_candidates(obj))
+        info = payload.get("info")
+        snapshot = find_usage((info, payload, obj), ("total_token_usage",))
+        if snapshot is None and obj.get("type") == "result":
+            snapshot = find_usage((obj,), ("usage",))
+        if snapshot is not None:
+            mapped = map_usage_payload(snapshot, legacy=payload.get("type") == "token_count")
+            if usage_has_values(mapped):
+                cumulative_usage = mapped
+        else:
+            message = obj.get("message")
+            usage = find_usage((message, obj, payload, info), ("usage", "token_usage"))
+            if usage is not None:
+                message_id = message.get("id") if isinstance(message, dict) else None
+                if isinstance(message_id, str) and message_id:
+                    message_usage.setdefault(message_id, {}).update(usage)
+                else:
+                    add_usage(usage_total, map_usage_payload(usage))
 
         prompt_text = extract_user_prompt(obj)
         if prompt_text:
-            turn_count += 1
             timestamp = sanitize_text(obj.get("timestamp"))
-            dedupe_key = (timestamp, prompt_text)
-            if dedupe_key not in seen_prompt_keys:
-                prompts.append({"text": prompt_text, "timestamp": obj.get("timestamp")})
+            uuid = obj.get("uuid")
+            if isinstance(uuid, str) and uuid:
+                dedupe_key = ("uuid", uuid)
+            elif timestamp:
+                dedupe_key = (timestamp, prompt_text)
+            else:
+                dedupe_key = ()
+            if not dedupe_key or dedupe_key not in seen_prompt_keys:
+                prompts.append({"text": prompt_text, "timestamp": timestamp})
+            if dedupe_key:
                 seen_prompt_keys.add(dedupe_key)
 
         assistant_message = extract_assistant_message(obj)
         if assistant_message:
             final_message = assistant_message
 
-    usage_total = choose_usage_totals(usage_events)
+    if cumulative_usage is not None:
+        usage_total = cumulative_usage
+    else:
+        for usage in message_usage.values():
+            add_usage(usage_total, map_usage_payload(usage))
+
+    if jsonl_path.parent.name == "subagents" and jsonl_path.stem.startswith("agent-"):
+        meta["is_subagent"] = True
+        meta["session_id"] = jsonl_path.stem
+        if jsonl_path.parent.parent.name:
+            meta.setdefault("parent_session_id", jsonl_path.parent.parent.name)
 
     return build_session_result(
         jsonl_path=jsonl_path,
@@ -1260,35 +1334,32 @@ def parse_claude_style_session(
         prompts=prompts,
         final_message=final_message,
         max_user_instruction_chars=max_user_instruction_chars,
-        turn_count=turn_count,
+        turn_count=len(prompts),
     )
+
+
+def iter_records(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
+    for line in lines:
+        try:
+            obj = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(obj, dict):
+            yield obj
 
 
 def parse_session(jsonl_path: Path) -> dict[str, Any] | None:
     try:
-        lines = jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except Exception:
+        with jsonl_path.open(encoding="utf-8-sig", errors="replace") as transcript:
+            records = iter_records(transcript)
+            first = next(records, None)
+            if first is None:
+                return None
+            if first.get("type") == "session_meta":
+                return parse_legacy_style_session(jsonl_path, first, records)
+            return parse_claude_style_session(jsonl_path, first, records)
+    except OSError:
         return None
-
-    if not lines:
-        return None
-
-    objects: list[dict[str, Any]] = []
-    for line in lines:
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict):
-            objects.append(obj)
-
-    if not objects:
-        return None
-
-    first = objects[0]
-    if first.get("type") == "session_meta":
-        return parse_legacy_style_session(jsonl_path, objects)
-    return parse_claude_style_session(jsonl_path, objects)
 
 
 def analyze_all(session_files: list[Path] | None = None) -> tuple[
@@ -1310,15 +1381,23 @@ def analyze_all(session_files: list[Path] | None = None) -> tuple[
             continue
         if not session_in_range(session, cutoff):
             continue
-        projects[session["project"]].append(session)
-        sessions_by_id[session["session_id"]] = session
+        previous = sessions_by_id.get(session["session_id"])
+        if previous is None or (
+            session["total_tokens"], session["prompt_count"]
+        ) > (
+            previous["total_tokens"], previous["prompt_count"]
+        ):
+            sessions_by_id[session["session_id"]] = session
 
     children_by_parent: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for sessions in projects.values():
-        for session in sessions:
-            parent_id = session.get("parent_session_id")
-            if parent_id:
-                children_by_parent[parent_id].append(session)
+    for session in sessions_by_id.values():
+        parent_id = session.get("parent_session_id")
+        if session["is_subagent"] and parent_id and parent_id != session["session_id"]:
+            parent = sessions_by_id.get(parent_id)
+            if session["project"] == "unknown" and parent is not None:
+                session["project"] = parent["project"]
+            children_by_parent[parent_id].append(session)
+        projects[session["project"]].append(session)
 
     return projects, children_by_parent, sessions_by_id
 
@@ -1393,7 +1472,7 @@ def compute_descendant_subagent_stats(
     total_tokens = 0
     total_count = 0
     stack = list(children_by_parent.get(session_id, []))
-    visited: set[str] = set()
+    visited = {session_id}
 
     while stack:
         child = stack.pop()
@@ -1516,6 +1595,7 @@ def write_report(
 
     grand_input = sum(s["usage"].get("input_tokens", 0) for s in summaries)
     grand_cached = sum(s["usage"].get("cached_input_tokens", 0) for s in summaries)
+    grand_cache_creation = sum(s["usage"].get("cache_creation_input_tokens", 0) for s in summaries)
     grand_output = sum(s["usage"].get("output_tokens", 0) for s in summaries)
     grand_reasoning = sum(s["usage"].get("reasoning_output_tokens", 0) for s in summaries)
     grand_total = sum(s["total_tokens"] for s in summaries)
@@ -1546,6 +1626,7 @@ def write_report(
         tr("report_total_tokens", value=format_tokens(grand_total)),
         tr("report_input", value=format_tokens(grand_input)),
         tr("report_cached_input", value=format_tokens(grand_cached)),
+        tr("report_cache_creation", value=format_tokens(grand_cache_creation)),
         tr("report_output", value=format_tokens(grand_output)),
         tr("report_reasoning_output", value=format_tokens(grand_reasoning)),
         tr(
@@ -1560,8 +1641,8 @@ def write_report(
         "",
         tr("report_by_project"),
         "",
-        f"| {tr('table_project')} | {tr('table_sessions')} | {tr('col_total')} | {tr('col_input')} | {tr('col_cached_input')} | {tr('col_output')} | {tr('col_reasoning')} | {tr('table_subagents')} |",
-        "|---------|----------|-------|-------|--------------|--------|-----------|-----------|",
+        f"| {tr('table_project')} | {tr('table_sessions')} | {tr('col_total')} | {tr('col_input')} | {tr('col_cached_input')} | {tr('col_cache_creation')} | {tr('col_output')} | {tr('col_reasoning')} | {tr('table_subagents')} |",
+        "|---------|----------|-------|-------|--------------|----------------|--------|-----------|-----------|",
     ]
 
     for summary in summaries:
@@ -1571,6 +1652,7 @@ def write_report(
             f"| {format_tokens(summary['total_tokens'])} "
             f"| {format_tokens(usage.get('input_tokens', 0))} "
             f"| {format_tokens(usage.get('cached_input_tokens', 0))} "
+            f"| {format_tokens(usage.get('cache_creation_input_tokens', 0))} "
             f"| {format_tokens(usage.get('output_tokens', 0))} "
             f"| {format_tokens(usage.get('reasoning_output_tokens', 0))} "
             f"| {summary['subagent_count']} ({format_tokens(summary['subagent_tokens'])}) |"
@@ -1588,16 +1670,16 @@ def write_report(
                 tokens=format_tokens(session["total_tokens"]),
             )
         )
-        lines.append(tr("report_session_label", session_id=session["session_id"]))
+        lines.append(tr("report_session_label", session_id=escape_markdown(session["session_id"])))
         if session.get("timestamp_start"):
             lines.append(
                 tr(
                     "report_started_label",
-                    value=session["timestamp_start"][:19].replace("T", " "),
+                    value=escape_markdown(session["timestamp_start"][:19].replace("T", " ")),
                 )
             )
         if session.get("cwd"):
-            lines.append(tr("report_cwd_label", value=session["cwd"]))
+            lines.append(tr("report_cwd_label", value=escape_markdown(session["cwd"])))
         child_count = len(children_by_parent.get(session["session_id"], []))
         lines.append(tr("report_direct_subagents_label", count=child_count))
 
@@ -1607,6 +1689,7 @@ def write_report(
                 "report_tokens_label",
                 input=format_tokens(usage.get("input_tokens", 0)),
                 cached_input=format_tokens(usage.get("cached_input_tokens", 0)),
+                cache_creation=format_tokens(usage.get("cache_creation_input_tokens", 0)),
                 output=format_tokens(usage.get("output_tokens", 0)),
                 reasoning=format_tokens(usage.get("reasoning_output_tokens", 0)),
             )
@@ -1615,7 +1698,7 @@ def write_report(
         if session["prompts"]:
             first_prompt = get_first_prompt_text(session, limit=400)
             lines.append(tr("report_first_prompt_label"))
-            lines.append(f"  > {first_prompt}")
+            lines.append(f"  > {escape_markdown(first_prompt)}")
         lines.append("")
 
     lines.extend(
@@ -1631,7 +1714,7 @@ def write_report(
         find_input_output_ratio_outliers(projects), 1
     ):
         lines.append(
-            f"| {index} | {format_table_cell(project_name, limit=80)} | `{short_session_id(session['session_id'])}` "
+            f"| {index} | {format_table_cell(project_name, limit=80)} | {escape_markdown(short_session_id(session['session_id']))} "
             f"| {format_ratio(session.get('input_output_ratio'))} "
             f"| {format_ratio(get_cached_input_to_output_ratio(session))} "
             f"| {format_tokens(session['total_tokens'])} "
@@ -1653,7 +1736,7 @@ def write_report(
     ):
         overhead_ratio = descendant_tokens / max(session["total_tokens"], 1)
         lines.append(
-            f"| {index} | {format_table_cell(project_name, limit=80)} | `{short_session_id(session['session_id'])}` "
+            f"| {index} | {format_table_cell(project_name, limit=80)} | {escape_markdown(short_session_id(session['session_id']))} "
             f"| {descendant_count} "
             f"| {format_tokens(descendant_tokens)} "
             f"| {format_percent(overhead_ratio * 100)} "
@@ -1666,23 +1749,24 @@ def write_report(
             "",
             tr("report_most_costly_subagents"),
             "",
-            f"| # | {tr('table_project')} | {tr('col_parent_session')} | {tr('col_subagent')} | {tr('col_role')} | {tr('table_total_tokens')} | {tr('col_input')} | {tr('col_cached_input')} | {tr('col_output')} |",
-            "|---|---------|----------------|----------|------|--------------|-------|--------------|--------|",
+            f"| # | {tr('table_project')} | {tr('col_parent_session')} | {tr('col_subagent')} | {tr('col_role')} | {tr('table_total_tokens')} | {tr('col_input')} | {tr('col_cached_input')} | {tr('col_cache_creation')} | {tr('col_output')} |",
+            "|---|---------|----------------|----------|------|--------------|-------|--------------|----------------|--------|",
         ]
     )
 
     for index, (project_name, session) in enumerate(find_costly_subagents(projects, top_n=20), 1):
         usage = session["usage"]
-        parent_label = short_session_id(session.get("parent_session_id"))
+        parent_label = escape_markdown(short_session_id(session.get("parent_session_id")))
         subagent_label = format_table_cell(session.get("subagent_label") or "?", limit=48)
         role_label = format_table_cell(session.get("agent_role") or "?", limit=48)
         lines.append(
-            f"| {index} | {format_table_cell(project_name, limit=80)} | `{parent_label}` "
+            f"| {index} | {format_table_cell(project_name, limit=80)} | {parent_label} "
             f"| {subagent_label} "
             f"| {role_label} "
             f"| {format_tokens(session['total_tokens'])} "
             f"| {format_tokens(usage.get('input_tokens', 0))} "
             f"| {format_tokens(usage.get('cached_input_tokens', 0))} "
+            f"| {format_tokens(usage.get('cache_creation_input_tokens', 0))} "
             f"| {format_tokens(usage.get('output_tokens', 0))} |"
         )
 
@@ -1762,7 +1846,7 @@ def write_report(
         find_instruction_heavy_sessions(projects), 1
     ):
         lines.append(
-            f"| {index} | {format_table_cell(project_name, limit=80)} | `{short_session_id(session['session_id'])}` "
+            f"| {index} | {format_table_cell(project_name, limit=80)} | {escape_markdown(short_session_id(session['session_id']))} "
             f"| {format_tokens(session['base_instruction_chars'])} "
             f"| {format_tokens(session['max_user_instruction_chars'])} "
             f"| {format_tokens(session['instruction_chars'])} "
@@ -1787,7 +1871,7 @@ def write_report(
             )
         )
 
-    if grand_output > 0:
+    if 0 < grand_output < max(grand_input, grand_cached):
         cached_output_ratio = grand_cached / grand_output
         input_output_ratio = grand_input / grand_output
         lines.append(
@@ -1814,8 +1898,8 @@ def write_report(
         lines.append(
             tr(
                 "insight_hotspot",
-                session_id=parent_session["session_id"],
-                project=project_name,
+                session_id=escape_markdown(parent_session["session_id"]),
+                project=escape_markdown(project_name),
                 descendant_count=descendant_count,
                 descendant_tokens=format_tokens(descendant_tokens),
                 overhead_ratio=format_percent(overhead_ratio * 100),
@@ -1828,14 +1912,14 @@ def write_report(
         lines.append(
             tr(
                 "insight_instruction_heavy",
-                session_id=session["session_id"],
-                project=project_name,
+                session_id=escape_markdown(session["session_id"]),
+                project=escape_markdown(project_name),
                 instruction_chars=format_tokens(session["instruction_chars"]),
                 instruction_tokens=format_tokens(session["instruction_token_estimate"]),
             )
         )
 
-    report_path.write_text("\n".join(lines) + "\n")
+    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8", errors="backslashreplace")
     return report_path
 
 
@@ -1850,6 +1934,7 @@ def build_json_report(
 
     grand_input = sum(s["usage"].get("input_tokens", 0) for s in summaries)
     grand_cached = sum(s["usage"].get("cached_input_tokens", 0) for s in summaries)
+    grand_cache_creation = sum(s["usage"].get("cache_creation_input_tokens", 0) for s in summaries)
     grand_output = sum(s["usage"].get("output_tokens", 0) for s in summaries)
     grand_reasoning = sum(s["usage"].get("reasoning_output_tokens", 0) for s in summaries)
     grand_total = sum(s["total_tokens"] for s in summaries)
@@ -1944,6 +2029,7 @@ def build_json_report(
 
     return {
         "metadata": {
+            "analyzer_version": VERSION,
             "generated_at": datetime.now().isoformat(),
             "range": f"since {cutoff.date().isoformat()}" if cutoff else "all_time",
             "filters": {
@@ -1964,6 +2050,7 @@ def build_json_report(
             "total_tokens": grand_total,
             "input_tokens": grand_input,
             "cached_input_tokens": grand_cached,
+            "cache_creation_input_tokens": grand_cache_creation,
             "output_tokens": grand_output,
             "reasoning_output_tokens": grand_reasoning,
             "subagent_sessions": total_subagent_count,
@@ -1987,7 +2074,11 @@ def build_json_report(
 def write_json_report(report_data: dict[str, Any]) -> Path:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     json_path = OUTPUT_DIR / "token_report.json"
-    json_path.write_text(json.dumps(report_data, ensure_ascii=False, indent=2) + "\n")
+    json_path.write_text(
+        json.dumps(report_data, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+        errors="backslashreplace",
+    )
     return json_path
 
 
@@ -1995,11 +2086,14 @@ def write_prompts_by_project(projects: dict[str, list[dict[str, Any]]]) -> Path:
     prompts_dir = OUTPUT_DIR / "prompts"
     prompts_dir.mkdir(parents=True, exist_ok=True)
 
-    for project_name, sessions in projects.items():
+    used_names: set[str] = set()
+    for project_name, sessions in sorted(projects.items()):
         all_prompts = []
+        sessions_with_prompts = 0
         for session in sessions:
-            if session["is_subagent"]:
+            if session["is_subagent"] or not session["prompts"]:
                 continue
+            sessions_with_prompts += 1
             for prompt in session["prompts"]:
                 all_prompts.append(
                     {
@@ -2012,17 +2106,26 @@ def write_prompts_by_project(projects: dict[str, list[dict[str, Any]]]) -> Path:
         if not all_prompts:
             continue
 
-        all_prompts.sort(key=lambda item: item["timestamp"] or "")
+        all_prompts.sort(
+            key=lambda item: parse_iso_datetime(item["timestamp"])
+            or datetime.min.replace(tzinfo=timezone.utc)
+        )
         safe_name = make_safe_filename(project_name)
-        out_path = prompts_dir / f"{safe_name}.md"
+        filename = safe_name
+        suffix = 1
+        while unicodedata.normalize("NFC", filename).casefold() in used_names:
+            suffix += 1
+            filename = f"{safe_name}-{suffix}"
+        used_names.add(unicodedata.normalize("NFC", filename).casefold())
+        out_path = prompts_dir / f"{filename}.md"
 
         lines = [
-            tr("prompts_title", project=project_name),
+            tr("prompts_title", project=escape_markdown(project_name)),
             "",
             tr(
                 "prompts_summary",
                 prompt_count=len(all_prompts),
-                session_count=len(sessions),
+                session_count=sessions_with_prompts,
             ),
             "",
         ]
@@ -2037,18 +2140,18 @@ def write_prompts_by_project(projects: dict[str, list[dict[str, Any]]]) -> Path:
                 tr(
                     "prompts_session_item",
                     index=index,
-                    timestamp=timestamp,
-                    session_id=prompt["session_id"][:8],
+                    timestamp=escape_markdown(timestamp),
+                    session_id=escape_markdown(prompt["session_id"][:8]),
                 )
             )
             lines.append("")
             if REDACT_PROMPTS:
                 lines.append(redact_prompt_text(prompt["text"]))
             else:
-                lines.append(prompt["text"])
+                lines.extend(f"    {line}" for line in prompt["text"].splitlines())
             lines.append("")
 
-        out_path.write_text("\n".join(lines))
+        out_path.write_text("\n".join(lines), encoding="utf-8", errors="backslashreplace")
 
     return prompts_dir
 
@@ -2096,16 +2199,21 @@ def print_summary(
             first_prompt = get_first_prompt_text(session, limit=max(50, terminal_columns - 12))
         prompt_width = max(50, terminal_columns - 12)
         print(
-            f"  [{started}] {project_name}: {format_tokens(session['total_tokens'])}"
+            f"  [{started}] {sanitize_text(project_name)}: {format_tokens(session['total_tokens'])}"
         )
         print(f"      {truncate_text(first_prompt, prompt_width)}")
         print("")
 
 
 def main(argv: list[str] | None = None) -> int:
+    global OUTPUT_DIR
     try:
         args = parse_args(argv)
         configure_runtime(args)
+        get_cutoff()
+    except OverflowError:
+        print(f"{tr('error_prefix')}: --since-days is out of range", file=sys.stderr)
+        return 2
     except ValueError as exc:
         print(f"{tr('error_prefix')}: {exc}", file=sys.stderr)
         return 2
@@ -2116,26 +2224,35 @@ def main(argv: list[str] | None = None) -> int:
     if not session_files:
         print(tr("console_no_jsonl_hint"))
         for directory in SESSION_DIRS:
-            print(f"  - {directory}")
+            print(f"  - {sanitize_text(directory)}")
     projects, children_by_parent, sessions_by_id = analyze_all(session_files)
     summaries = summarize_projects(projects)
 
     print(tr("console_found_projects", count=len(projects)))
+    if session_files and not projects:
+        print(tr("console_no_usage"))
     print_summary(summaries, projects)
 
-    report_path = write_report(projects, summaries, children_by_parent, sessions_by_id)
-    json_path = None
-    if WRITE_JSON:
-        report_data = build_json_report(projects, summaries, children_by_parent, sessions_by_id)
-        json_path = write_json_report(report_data)
-    prompts_dir = write_prompts_by_project(projects)
+    try:
+        OUTPUT_DIR = reserve_output_dir(OUTPUT_DIR, args.output_dir, REPORT_LANG)
+        report_path = write_report(projects, summaries, children_by_parent, sessions_by_id)
+        json_path = None
+        if WRITE_JSON:
+            report_data = build_json_report(projects, summaries, children_by_parent, sessions_by_id)
+            json_path = write_json_report(report_data)
+        prompts_dir = write_prompts_by_project(projects)
+    except OSError as exc:
+        print(f"{tr('error_prefix')}: {sanitize_text(exc)}", file=sys.stderr)
+        return 1
 
-    print("\n" + tr("console_full_report", path=report_path))
+    print("\n" + tr("console_full_report", path=sanitize_text(report_path)))
     if json_path:
-        print(tr("console_json_report", path=json_path))
-    print(tr("console_prompts", path=prompts_dir))
+        print(tr("console_json_report", path=sanitize_text(json_path)))
+    print(tr("console_prompts", path=sanitize_text(prompts_dir)))
     return 0
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     sys.exit(main(sys.argv[1:]))

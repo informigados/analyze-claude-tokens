@@ -6,6 +6,8 @@ token_report.md
 token_report.json
 prompts/
 reports/
+*.jsonl
+*.jsonl.gz
 
 # Test/cache tooling
 .pytest_cache/
@@ -15,3 +17,12 @@ reports/
 .venv/
 .mypy_cache/
 .coverage
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+.claude/
+.codex/
+.local/
+*.local.*

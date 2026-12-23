@@ -1,22 +1,16 @@
 import importlib.util
 import json
 import os
+import subprocess
+import sys
+import tempfile
 import unittest
-import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "analyze-claude-tokens.py"
-TEST_TMP_ROOT = Path(__file__).resolve().parents[1] / ".tmp-test"
-TEST_TMP_ROOT.mkdir(parents=True, exist_ok=True)
-
-
-def build_tmp_file(name: str) -> Path:
-    run_dir = TEST_TMP_ROOT / f"run-{uuid.uuid4().hex}"
-    run_dir.mkdir(parents=True, exist_ok=True)
-    return run_dir / name
 
 
 def load_module():
@@ -33,8 +27,39 @@ class AnalyzeClaudeTokensTests(unittest.TestCase):
     def setUpClass(cls):
         cls.mod = load_module()
 
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def write_transcript(self, relative_path, records):
+        path = self.root / relative_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "\n".join(json.dumps(record, ensure_ascii=False) for record in records) + "\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def run_cli(self, *args, env_overrides=None):
+        env = os.environ.copy()
+        for name in (
+            "CLAUDE_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_SESSION_DIRS", "OUTPUT_DIR",
+            "REPORT_LANG", "SINCE_DATE", "SINCE_DAYS", "REDACT_PROMPTS", "WRITE_JSON",
+        ):
+            env.pop(name, None)
+        env.update(env_overrides or {})
+        return subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), *map(str, args)],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=20,
+        )
+
     def test_parse_session_extracts_usage_and_prompt(self):
-        file_path = build_tmp_file("tmp-test-session.jsonl")
+        file_path = self.root / "tmp-test-session.jsonl"
         lines = [
             {
                 "type": "session_meta",
@@ -392,7 +417,7 @@ class AnalyzeClaudeTokensTests(unittest.TestCase):
         self.assertEqual(cached_ratio, 2.5)
 
     def test_parse_session_uses_last_token_count_event(self):
-        file_path = build_tmp_file("tmp-test-session.jsonl")
+        file_path = self.root / "tmp-test-session.jsonl"
         lines = [
             {
                 "type": "session_meta",
@@ -459,7 +484,7 @@ class AnalyzeClaudeTokensTests(unittest.TestCase):
         )
 
     def test_parse_session_supports_claude_style_transcript(self):
-        file_path = build_tmp_file("tmp-test-claude-session.jsonl")
+        file_path = self.root / "tmp-test-claude-session.jsonl"
         lines = [
             {
                 "type": "session_start",
@@ -501,6 +526,158 @@ class AnalyzeClaudeTokensTests(unittest.TestCase):
         self.assertEqual(session["usage"]["total_tokens"], 200)
         self.assertEqual(session["prompt_count"], 1)
         self.assertEqual(session["prompts"][0]["text"], "hello from claude transcript")
+
+
+    def test_claude_counts_each_message_and_includes_both_cache_fields(self):
+        path = self.write_transcript("session.jsonl", [
+            {"type": "file-history-snapshot"},
+            {"type": "user", "sessionId": "session-a", "cwd": r"C:\work\sample",
+             "timestamp": "2026-01-02T12:30:00Z",
+             "message": {"content": [{"type": "text", "text": "Line one\nLine two"}]}},
+            {"type": "assistant", "message": {"id": "message-1", "usage": {
+                "input_tokens": 5, "cache_creation_input_tokens": 30, "output_tokens": 1,
+            }}},
+            {"type": "assistant", "message": {"id": "message-1", "usage": {"output_tokens": 4}}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "content": "Tool output"},
+            ]}},
+            {"type": "user", "isMeta": True, "message": {"content": "Internal message"}},
+            {"type": "assistant", "message": {"id": "message-2", "usage": {
+                "input_tokens": 6, "cache_read_input_tokens": 35, "output_tokens": 8,
+            }}, "usage": {"input_tokens": 90}},
+        ])
+        session = self.mod.parse_session(path)
+        self.assertEqual(session["session_id"], "session-a")
+        self.assertEqual(session["project"], "sample")
+        self.assertEqual(session["usage"]["input_tokens"], 11)
+        self.assertEqual(session["usage"]["cached_input_tokens"], 35)
+        self.assertEqual(session["usage"]["cache_creation_input_tokens"], 30)
+        self.assertEqual(session["usage"]["output_tokens"], 12)
+        self.assertEqual(session["total_tokens"], 88)
+        self.assertEqual(session["prompt_count"], 1)
+        self.assertEqual(session["prompts"][0]["text"], "Line one\nLine two")
+
+    def test_generic_cumulative_usage_takes_precedence_over_message_usage(self):
+        path = self.write_transcript("rollup.jsonl", [
+            {"type": "assistant", "usage": {"input_tokens": 20, "output_tokens": 9}},
+            {"type": "session_usage", "total_token_usage": {"total_tokens": 40}},
+            {"type": "assistant", "usage": {"input_tokens": 20, "output_tokens": 5}},
+            {"type": "session_usage", "total_token_usage": {"total_tokens": 54}},
+        ])
+        self.assertEqual(self.mod.parse_session(path)["total_tokens"], 54)
+
+    def test_legacy_parser_skips_malformed_rows_and_supports_utf8_bom(self):
+        path = self.root / "legacy.jsonl"
+        path.write_text(
+            '{"type":"session_meta","payload":{"git":[],"cwd":99,'
+            '"source":{"subagent":null}}}\n'
+            '{"type":"turn_context","payload":null}\n'
+            '{"type":"event_msg","payload":{"type":"token_count","info":[]}}\n'
+            '{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":'
+            '{"input_tokens":30,"cached_input_tokens":10,"output_tokens":4}}}}\n'
+            '{"type":"event_msg","payload":',
+            encoding="utf-8-sig",
+        )
+        session = self.mod.parse_session(path)
+        self.assertEqual(session["session_id"], "legacy")
+        self.assertEqual(session["total_tokens"], 34)
+        self.assertIsNone(session["parent_session_id"])
+
+    def test_nested_subagent_and_overlapping_transcript_roots(self):
+        parent = self.write_transcript("logs/parent.jsonl", [
+            {"type": "assistant", "sessionId": "parent", "cwd": "/work/sample",
+             "usage": {"output_tokens": 10}},
+        ])
+        self.write_transcript("logs/copies/backup.jsonl", [
+            {"type": "assistant", "sessionId": "parent", "usage": {"output_tokens": 5}},
+        ])
+        agent = self.write_transcript("logs/parent/subagents/agent-child.jsonl", [
+            {"type": "assistant", "sessionId": "parent", "usage": {"output_tokens": 7}},
+        ])
+        with patch.object(self.mod, "SESSION_DIRS", [parent.parent, agent.parent]):
+            files = self.mod.iter_session_files()
+        self.assertEqual(len(files), 3)
+        with patch.multiple(self.mod, SINCE_DATE=None, SINCE_DAYS=None):
+            projects, children, sessions = self.mod.analyze_all(files)
+        self.assertEqual(set(sessions), {"parent", "agent-child"})
+        self.assertEqual([item["total_tokens"] for item in projects["sample"]], [10, 7])
+        self.assertEqual(self.mod.compute_descendant_subagent_stats("parent", children), (1, 7))
+
+    def test_cutoff_accepts_naive_timestamps_as_utc_and_requires_a_valid_date(self):
+        cutoff = datetime(2026, 4, 10, tzinfo=timezone.utc)
+        for timestamp, included in (
+            ("2026-04-10T00:00:00", True),
+            ("2026-04-10T00:30:00+01:00", False),
+            ("2026-04-09T23:30:00-01:00", True),
+            (None, False),
+            ("unspecified", False),
+        ):
+            with self.subTest(timestamp=timestamp):
+                self.assertEqual(
+                    self.mod.session_in_range({"timestamp_start": timestamp}, cutoff), included
+                )
+
+    def test_cli_generates_utf8_reports_and_isolates_redacted_reruns(self):
+        sample_prompt = "Pergunta de exemplo 🐝\nSegunda linha"
+        for index, project in enumerate(("A|B", "a/b", "CON"), start=1):
+            self.write_transcript(f"logs/{index}.jsonl", [
+                {"type": "user", "project": project, "timestamp": "2026-04-10T00:00:00",
+                 "message": {"content": sample_prompt}},
+                {"type": "assistant", "usage": {"input_tokens": 10, "output_tokens": 5,
+                                               "cache_creation_input_tokens": 3}},
+            ])
+        out = self.root / "export"
+        options = ("--only-session-dirs", "--session-dir", "logs", "--output-dir", out, "--lang", "pt-br")
+        result = self.run_cli(*options, "--since-days", 0, env_overrides={"SINCE_DATE": "2099-01-01"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads((out / "token_report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["metadata"]["analyzer_version"], self.mod.VERSION)
+        self.assertEqual(report["totals"]["total_tokens"], 54)
+        self.assertEqual(report["totals"]["cache_creation_input_tokens"], 9)
+        self.assertIn("Totais Gerais", (out / "token_report.md").read_text(encoding="utf-8"))
+        prompt_files = list((out / "prompts").glob("*.md"))
+        self.assertEqual(len(prompt_files), 3)
+        for path in prompt_files:
+            prompt_report = path.read_text(encoding="utf-8")
+            self.assertIn("    Pergunta de exemplo 🐝\n    Segunda linha", prompt_report)
+
+        rerun = self.run_cli(*options, "--redact-prompts", "--no-json")
+        self.assertEqual(rerun.returncode, 0, rerun.stderr)
+        self.assertNotIn("Pergunta de exemplo", rerun.stdout)
+        run_dir, = out.glob("pt-br-*")
+        self.assertFalse((run_dir / "token_report.json").exists())
+        reports = list(run_dir.rglob("*.md"))
+        self.assertEqual(len(reports), 4)
+        for path in reports:
+            content = path.read_text(encoding="utf-8")
+            self.assertNotIn("Pergunta de exemplo", content)
+            self.assertIn("redacted prompt", content)
+        self.assertTrue((out / "token_report.json").exists())
+
+        json_rerun = self.run_cli(
+            "--only-session-dirs", "--session-dir", "logs", "--output-dir", "redacted",
+            "--redact-prompts", "--json",
+        )
+        self.assertEqual(json_rerun.returncode, 0, json_rerun.stderr)
+        json_content = (self.root / "redacted" / "token_report.json").read_text(encoding="utf-8")
+        self.assertNotIn("Pergunta de exemplo", json_content)
+        self.assertIn("redacted prompt", json_content)
+
+    def test_cli_reports_invalid_filters_and_output_paths(self):
+        for option, value in (
+            ("--since-date", "2026-2-01"), ("--since-date", "2026-02-30"),
+            ("--since-days", "-1"), ("--since-days", "1000000000"),
+        ):
+            with self.subTest(value=value):
+                result = self.run_cli(option, value)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(option, result.stderr)
+        path = self.root / "file"
+        path.touch()
+        result = self.run_cli("--only-session-dirs", "--session-dir", "logs", "--output-dir", path)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Error", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":

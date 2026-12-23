@@ -4,40 +4,34 @@
 
 ## ✅ Supported Versions
 
-This project currently follows a simple support model:
+Security fixes target the latest stable release and the default branch.
 
 | Version | Status |
 | ------- | ------ |
-| Latest release (`main`) | ✅ Supported |
-| Older releases | ⚠️ Best effort |
+| 1.1.x and `main` | ✅ Supported |
+| 1.0.x | ⚠️ Best effort |
 
 ## 🚨 Reporting a Vulnerability
 
-If you find a security issue, please report it responsibly:
+Use GitHub's private reporting form. If you have trouble accessing the form, contact the maintainers for a private reporting channel. [Report a vulnerability](https://github.com/informigados/analyze-claude-tokens/security/advisories/new)
 
-1. Prefer **GitHub Security Advisories (private report)** for this repository.
-2. If private reporting is unavailable, open an issue titled: `SECURITY: <short summary>`.
-3. Do **not** include secrets, tokens, private logs, or exploit code in public issues.
-
-Please include:
+Include as much of the following as possible.
 
 - Affected file(s) and function(s)
 - Reproduction steps
 - Expected vs actual behavior
 - Impact assessment
 - Suggested fix (optional)
+- A synthetic input file if the issue depends on a transcript
+
+Keep real transcripts, credentials, and generated reports in your local workspace.
 
 ## ⏱️ Response Expectations
 
-- Initial triage response: up to **7 days**
-- Status updates for validated issues: every **7-14 days**
-- Fix timeline depends on severity and maintainer availability
+We aim to acknowledge private reports within **7 days** and provide updates on confirmed issues every **7–14 days**. Fix timing depends on severity and maintainer availability.
 
 ## 🛡️ Scope Notes
 
-This script is local/offline-oriented and does not run a network service.  
-Main risks are usually related to:
+The analyzer reads local transcript files and writes reports locally. By default, the console and generated reports can contain prompt excerpts or full prompts. Use `--redact-prompts` to replace prompt text with character counts. The reports still include metadata such as local paths, project names, timestamps, and session IDs.
 
-- Unsafe handling of local logs
-- Accidental exposure of sensitive prompt content
-- Misconfiguration of output/report directories
+Generated files use your operating system's permissions for the destination directory. Use a directory you control, and review the report before sharing it. A redacted run creates its own output when prior reports exist. Older reports remain on disk with their original content.
