@@ -253,28 +253,27 @@ class AnalyzeClaudeTokensTests(unittest.TestCase):
             self.assertIsNone(self.mod.parse_optional_int_env("TEST_OPTIONAL_INT"))
 
     def test_parse_session_dirs_list_parses_multiple_paths(self):
-        raw = os.pathsep.join(["C:/logs/a", "C:/logs/b"])
-        parsed = self.mod.parse_session_dirs_list(raw)
-        self.assertEqual(len(parsed), 2)
-        self.assertTrue(str(parsed[0]).replace("\\", "/").lower().endswith("c:/logs/a"))
-        self.assertTrue(str(parsed[1]).replace("\\", "/").lower().endswith("c:/logs/b"))
+        paths = [self.root / "logs" / name for name in ("a", "b")]
+        raw = os.pathsep.join(map(str, paths))
+        self.assertEqual(self.mod.parse_session_dirs_list(raw), paths)
 
     def test_build_session_dirs_merges_default_env_and_cli(self):
-        cli_dir = Path("C:/cli-sessions")
-        env_dir = Path("C:/env-sessions")
+        cli_dir = self.root / "cli-sessions"
+        env_dir = self.root / "env-sessions"
+        claude_home = self.root / "claude-home"
         with patch.dict(
             os.environ,
             {"CLAUDE_SESSION_DIRS": str(env_dir)},
             clear=False,
         ):
             session_dirs = self.mod.build_session_dirs(
-                Path("C:/claude-home"),
+                claude_home,
                 [str(cli_dir)],
             )
 
-        normalized = {str(item).replace("\\", "/").lower() for item in session_dirs}
-        self.assertIn(str(cli_dir).replace("\\", "/").lower(), normalized)
-        self.assertIn(str(env_dir).replace("\\", "/").lower(), normalized)
+        self.assertIn(cli_dir, session_dirs)
+        self.assertIn(env_dir, session_dirs)
+        self.assertIn(claude_home / "projects", session_dirs)
 
     def test_default_output_dir_includes_language_and_timestamp(self):
         fixed_now = datetime(2026, 4, 1, 12, 34, 56)
